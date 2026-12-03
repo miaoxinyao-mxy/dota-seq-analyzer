@@ -5,8 +5,14 @@ import json
 import pandas as pd
 from collections import defaultdict, Counter
 from typing import List, Dict
-from helper_functions import get_arg_names, ensure_output_directories
+from helper_functions import (
+    get_arg_names, ensure_output_directories, parse_16s_manifest_header,
+)
+from extract_16s_reads import (
+    determine_16s_primers, locate_16s_r1_primer_end, locate_primer_match,
+)
 from algorithm_config import (
+    PRIMER_MAX_MISMATCHES, PRIMER_MAX_SHIFT, R2_PRIMER_START,
     ASV_MAX_DISTANCE as MAX_DISTANCE, ASV_MAX_SHIFT as MAX_SHIFT,
     ASV_MIN_READS as MIN_READS,
     ASV_MIXED_RATIO_THRESHOLD as MIXED_RATIO_THRESHOLD,
@@ -130,29 +136,63 @@ def read_16s_revised(fwd_16s_fastq: str, rev_16s_fastq: str) -> Dict[str, List[s
     return _16s_reads
     
 
-def read_16s_primer_starts(manifest_filename: str) -> Dict[str, int]:
-    """Load the detected 16S R1 primer start for each accepted read ID."""
-    starts = {}
+# 2026-12-03: Anchor 16S cores to the primer ends recorded upstream.
+# Reason: fixed read coordinates split one sequence into shifted ASVs when a barcode is 19/21 nt or a
+# primer/linker carries an indel. Core regions and lengths are unchanged (R1 90 nt, R2 50 nt).
+def read_16s_manifest(manifest_filename: str) -> Dict[str, tuple]:
+    """Load (r1_primer_start, r1_primer_end, r2_primer_end) per accepted 16S read ID.
+
+    Legacy start-only manifests give None for both primer ends; conduct_asv_typing
+    then locates them from the reads with the upstream primer matcher.
+    """
+    primers = {}
     with open(manifest_filename, "r") as manifest:
-        header = manifest.readline().rstrip("\n")
-        expected = "read_index\tread_id\tr1_primer_start"
-        if header != expected:
-            raise ValueError(f"Invalid 16S manifest header: {header!r}")
+        columns = parse_16s_manifest_header(manifest.readline())
+        index = {name: i for i, name in enumerate(columns)}
+        legacy = "r1_primer_end" not in index
         for line in manifest:
-            _, read_id, primer_start = line.rstrip("\n").split("\t")
-            starts[read_id] = int(primer_start)
-    return starts
+            values = line.rstrip("\n").split("\t")
+            if len(values) != len(columns):
+                raise ValueError(f"Invalid 16S manifest row: {line.rstrip()!r}")
+            r1_primer_start = int(values[index["r1_primer_start"]])
+            if legacy:
+                primers[values[1]] = (r1_primer_start, None, None)
+            else:
+                primers[values[1]] = (
+                    r1_primer_start,
+                    int(values[index["r1_primer_end"]]),
+                    int(values[index["r2_primer_end"]]),
+                )
+    return primers
 
 
-def extract_core(r1, r2, r1_primer_start=0):
-    """Slices and concatenates the predefined hypervariable core regions from R1 and R2."""
-    # 2026-09-08: Offset only the 16S R1 core by its detected stagger length.
-    # Reason: R2 and target-read coordinates are not staggered.
-    r1_start = R1_START + r1_primer_start
-    r1_end = R1_END + r1_primer_start
-    if len(r1) < r1_end or len(r2) < R2_END:
+def core_offsets(fwd_primer: str, rev_primer: str):
+    """Distances from the 16S-F and 16S-R primer ends to the configured core starts."""
+    r1_offset = R1_START - len(fwd_primer)
+    r2_offset = R2_START - (R2_PRIMER_START + len(rev_primer))
+    if r1_offset < 0 or r2_offset < 0:
+        raise ValueError("ASV core starts must lie after the 16S primers")
+    return r1_offset, r2_offset
+
+
+def locate_16s_primer_ends(r1, r2, r1_primer_start, fwd_primer, rev_primer):
+    """Primer ends for a legacy manifest row, using the upstream primer matcher."""
+    r1_primer = locate_16s_r1_primer_end(
+        r1, fwd_primer, r1_primer_start, PRIMER_MAX_MISMATCHES)
+    r2_primer = locate_primer_match(
+        r2, rev_primer, PRIMER_MAX_SHIFT, PRIMER_MAX_MISMATCHES, R2_PRIMER_START)
+    if r1_primer is None or r2_primer is None:
         return None
-    return r1[r1_start:r1_end] + "|" + r2[R2_START:R2_END]
+    return r1_primer[0], r2_primer[1]
+
+
+def extract_core(r1, r2, r1_core_start, r2_core_start):
+    """Slices and concatenates the hypervariable core regions from R1 and R2."""
+    r1_end = r1_core_start + (R1_END - R1_START)
+    r2_end = r2_core_start + (R2_END - R2_START)
+    if len(r1) < r1_end or len(r2) < r2_end:
+        return None
+    return r1[r1_core_start:r1_end] + "|" + r2[r2_core_start:r2_end]
 
 
 # =====================================================================
@@ -272,7 +312,9 @@ def conduct_asv_typing(
     final_barcodes = read_final_barcodes(barcode_summary_tsv_filename)
     bc_to_ids = read_b_with_ids(b_with_ids_filename)
     _16s_reads = read_16s_revised(fwd_16s_fastq, rev_16s_fastq)
-    r1_primer_starts = read_16s_primer_starts(r1_16s_manifest)
+    primer_coordinates = read_16s_manifest(r1_16s_manifest)
+    fwd_primer, rev_primer = determine_16s_primers(primers_file)
+    r1_offset, r2_offset = core_offsets(fwd_primer, rev_primer)
 
     # run ASV typing for each cell
     barcode_summary = {}
@@ -280,10 +322,17 @@ def conduct_asv_typing(
     for bc in final_barcodes:
         core_counter = Counter()
         for rid in bc_to_ids.get(bc, []):
-            if rid not in r1_primer_starts:
-                raise ValueError(f"16S read missing from primer-start manifest: {rid}")
+            if rid not in primer_coordinates:
+                raise ValueError(f"16S read missing from primer manifest: {rid}")
+            r1, r2 = _16s_reads[rid]
+            r1_primer_start, r1_primer_end, r2_primer_end = primer_coordinates[rid]
+            if r1_primer_end is None:
+                ends = locate_16s_primer_ends(r1, r2, r1_primer_start, fwd_primer, rev_primer)
+                if ends is None:
+                    raise ValueError(f"16S primers not found for manifest read: {rid}")
+                r1_primer_end, r2_primer_end = ends
             core = extract_core(
-                _16s_reads[rid][0], _16s_reads[rid][1], r1_primer_starts[rid])
+                r1, r2, r1_primer_end + r1_offset, r2_primer_end + r2_offset)
             if core is None:
                 continue
             core_counter[core] += 1

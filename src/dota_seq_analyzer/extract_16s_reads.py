@@ -3,10 +3,12 @@ from typing import Optional, Tuple
 import sys
 # 2026-08-28: Exit non-zero when a required stage input is missing.
 # Reason: the public CLI uses subprocess check=True to stop failed stages.
-from helper_functions import open_maybe_gzip, ensure_output_directories
+from helper_functions import (
+    open_maybe_gzip, ensure_output_directories, SIXTEEN_S_MANIFEST_COLUMNS,
+)
 from algorithm_config import (
     PRIMER_MAX_MISMATCHES, PRIMER_MAX_SHIFT, R2_PRIMER_START,
-    VALID_16S_R1_STARTS,
+    VALID_16S_R1_STARTS, R2_LINKER_SEQUENCE, R2_LINKER_MAX_INDEL,
 )
 import argparse
 import multiprocessing
@@ -201,6 +203,129 @@ def find_16s_r1_primer_start(
     return min(candidates)[2]
 
 
+# 2026-12-03: Keep the coordinates of the accepted 16S primer alignments.
+# Reason: ASV cores are anchored to the primer ends; acceptance uses the same candidates and edit limits as before.
+def locate_16s_r1_primer_end(
+    seq: str, primer: str, start: int, max_mm: int,
+    max_indel: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """Return (end, edits) of the best accepted 16S-F window at one R1 start.
+
+    The candidate windows and scoring are those of _primer_distance_at_start.
+    Ties are broken by the window length closest to the primer length.
+    """
+    seq = seq.strip().upper()
+    primer = primer.strip().upper()
+    if not seq or not primer or start < 0 or start >= len(seq):
+        return None
+    if max_indel is None:
+        max_indel = min(max_mm, 2)
+    best = None
+    for window_len in range(max(1, len(primer) - max_indel),
+                            min(len(seq) - start, len(primer) + max_indel) + 1):
+        distance = bounded_edit_distance(
+            primer, seq[start:start + window_len], max_mm)
+        if distance <= max_mm:
+            key = (distance, abs(window_len - len(primer)))
+            if best is None or key < best[0]:
+                best = (key, start + window_len, distance)
+    return None if best is None else (best[1], best[2])
+
+
+def locate_primer_match(
+    seq: str, primer: str,
+    max_shift: int, max_mm: int,
+    centre: int = 0,
+    max_indel: Optional[int] = None,
+) -> Optional[Tuple[int, int, int]]:
+    """Return (start, end, edits) of the best primer alignment near `centre`.
+
+    Enumerates exactly the candidate alignments of check_primer_match_seq, so a
+    result is returned if and only if check_primer_match_seq returns True.
+    Best = fewest edits; ties -> end closest to centre + len(primer), then the
+    smallest shift. For a 5'-clipped primer the start is extrapolated.
+    """
+    seq = seq.strip().upper()
+    primer = primer.strip().upper()
+    slen = len(seq)
+    plen = len(primer)
+    if slen == 0 or plen == 0:
+        return None
+    if max_indel is None:
+        max_indel = min(max_mm, 2)
+    expected_end = centre + plen
+    best = None
+    for shift in range(centre - max_shift, centre + max_shift + 1):
+        if shift >= centre:
+            seq_index_start = shift
+            primer_index_start = 0
+        else:
+            seq_index_start = centre
+            primer_index_start = abs(shift - centre)
+        if seq_index_start < 0 or seq_index_start >= slen or primer_index_start >= plen:
+            continue
+        primer_fragment = primer[primer_index_start:]
+        fragment_len = len(primer_fragment)
+        min_window_len = max(1, fragment_len - max_indel)
+        max_window_len = min(slen - seq_index_start, fragment_len + max_indel)
+        for window_len in range(min_window_len, max_window_len + 1):
+            seq_window = seq[seq_index_start:seq_index_start + window_len]
+            if len(seq_window) != window_len:
+                continue
+            if fragment_len == window_len:
+                distance = sum(a != b for a, b in zip(primer_fragment, seq_window))
+            else:
+                distance = bounded_edit_distance(primer_fragment, seq_window, max_mm)
+            if distance <= max_mm:
+                end = seq_index_start + window_len
+                key = (distance, abs(end - expected_end), abs(shift - centre))
+                if best is None or key < best[0]:
+                    best = (key, seq_index_start - primer_index_start, end, distance)
+    return None if best is None else (best[1], best[2], best[3])
+
+
+def locate_r2_linker(
+    seq: str, primer_start: int,
+    linker: str = R2_LINKER_SEQUENCE, max_indel: int = R2_LINKER_MAX_INDEL,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Return (barcode_length, edits) of the linker ending at the 16S-R primer start."""
+    seq = seq.strip().upper()
+    best = None
+    for window_len in range(len(linker) - max_indel, len(linker) + max_indel + 1):
+        start = primer_start - window_len
+        if start < 0:
+            continue
+        distance = bounded_edit_distance(linker, seq[start:primer_start], len(linker))
+        key = (distance, abs(window_len - len(linker)))
+        if best is None or key < best[0]:
+            best = (key, start, distance)
+    return (None, None) if best is None else (best[1], best[2])
+
+
+def locate_16s_primers(
+    f_seq: str, r_seq: str, fwd_primer: str, rev_primer: str,
+    max_shift: int, max_mm: int, primer_start_num: int,
+) -> Optional[Tuple]:
+    """Return the manifest coordinates of an accepted 16S read pair, else None.
+
+    (r1_primer_start, r1_primer_end, r2_primer_start, r2_primer_end,
+     r2_barcode_length, r2_linker_edits)
+    """
+    r1_primer_start = find_16s_r1_primer_start(f_seq, fwd_primer, max_mm)
+    if r1_primer_start is None:
+        return None
+    r2_primer = locate_primer_match(
+        r_seq, rev_primer, max_shift, max_mm, primer_start_num)
+    if r2_primer is None:
+        return None
+    r1_primer = locate_16s_r1_primer_end(f_seq, fwd_primer, r1_primer_start, max_mm)
+    if r1_primer is None:
+        raise ValueError("Accepted 16S-F start has no accepted primer window")
+    barcode_length, linker_edits = locate_r2_linker(r_seq, r2_primer[0])
+    return (r1_primer_start, r1_primer[0], r2_primer[0], r2_primer[1],
+            barcode_length, linker_edits)
+
+
 def _initialize_16s_worker(fwd_primer, rev_primer, max_shift, max_mm, primer_start_num):
     """Initialize invariant 16S matching data once per worker process."""
     global _16S_WORKER_CONFIG
@@ -210,14 +335,11 @@ def _initialize_16s_worker(fwd_primer, rev_primer, max_shift, max_mm, primer_sta
 def _classify_16s_chunk(records):
     """Classify one ordered chunk without writing output files."""
     fwd_primer, rev_primer, max_shift, max_mm, primer_start_num = _16S_WORKER_CONFIG
-    primer_starts = []
+    primer_coordinates = []
     for _, _, _, f_seq, r_seq, _, _ in records:
-        primer_start = find_16s_r1_primer_start(f_seq, fwd_primer, max_mm)
-        if primer_start is not None and not check_primer_match_seq(
-            r_seq, rev_primer, max_shift, max_mm, primer_start_num):
-            primer_start = None
-        primer_starts.append(primer_start)
-    return records, primer_starts
+        primer_coordinates.append(locate_16s_primers(
+            f_seq, r_seq, fwd_primer, rev_primer, max_shift, max_mm, primer_start_num))
+    return records, primer_coordinates
 
 
 def _read_16s_chunk(r1, r2, chunk_size, first_index):
@@ -241,12 +363,13 @@ def _read_16s_chunk(r1, r2, chunk_size, first_index):
     return records
 
 
-def _write_16s_record(record, primer_start, fwd_primer, rev_primer, primer_start_num,
+def _write_16s_record(record, primer_coordinates, fwd_primer, rev_primer, primer_start_num,
                       only_16s_r1, only_16s_r2, kraken_only_16s_r1, kraken_only_16s_r2,
                       manifest):
     """Write one already-classified record using the existing output format."""
-    if primer_start is None:
+    if primer_coordinates is None:
         return
+    primer_start = primer_coordinates[0]
     read_index, id_f, id_r, f_seq, r_seq, f_quality, r_quality = record
     only_16s_r1.write(f"{id_f}\n{f_seq}\n+\n{f_quality}\n")
     only_16s_r2.write(f"{id_r}\n{r_seq}\n+\n{r_quality}\n")
@@ -258,7 +381,9 @@ def _write_16s_record(record, primer_start, fwd_primer, rev_primer, primer_start
     kraken_only_16s_r1.write(f"{id_f}\n{trimmed_f_seq}\n+\n{trimmed_f_quality}\n")
     kraken_only_16s_r2.write(f"{id_r}\n{trimmed_r_seq}\n+\n{trimmed_r_quality}\n")
     read_id = id_f.split(" ")[0].lstrip("@")
-    manifest.write(f"{read_index}\t{read_id}\t{primer_start}\n")
+    values = (read_index, read_id) + tuple(
+        "NA" if value is None else value for value in primer_coordinates)
+    manifest.write("\t".join(map(str, values)) + "\n")
 
 
 def _create_16s_only_fastq_parallel(
@@ -275,7 +400,7 @@ def _create_16s_only_fastq_parallel(
          open(kraken_only_16s_r1_filename, "w") as kraken_only_16s_r1, \
          open(kraken_only_16s_r2_filename, "w") as kraken_only_16s_r2, \
          open(manifest_filename, "w") as manifest:
-        manifest.write("read_index\tread_id\tr1_primer_start\n")
+        manifest.write("\t".join(SIXTEEN_S_MANIFEST_COLUMNS) + "\n")
         def chunks():
             first_index = 0
             while True:
@@ -291,10 +416,10 @@ def _create_16s_only_fastq_parallel(
             initargs=(fwd_primer, rev_primer, max_shift, max_mm, primer_start_num),
         ) as pool:
             processed = 0
-            for records, primer_starts in pool.imap(_classify_16s_chunk, chunks()):
-                for record, primer_start in zip(records, primer_starts):
+            for records, primer_coordinates in pool.imap(_classify_16s_chunk, chunks()):
+                for record, coordinates in zip(records, primer_coordinates):
                     _write_16s_record(
-                        record, primer_start, fwd_primer, rev_primer, primer_start_num,
+                        record, coordinates, fwd_primer, rev_primer, primer_start_num,
                         only_16s_r1, only_16s_r2, kraken_only_16s_r1, kraken_only_16s_r2,
                         manifest,
                     )
@@ -346,7 +471,7 @@ def create_16s_only_fastq(
     open(kraken_only_16s_r2_filename, "w") as kraken_only_16s_r2, \
     open(manifest_filename, "w") as manifest:
 
-        manifest.write("read_index\tread_id\tr1_primer_start\n")
+        manifest.write("\t".join(SIXTEEN_S_MANIFEST_COLUMNS) + "\n")
         # read in the read_ID line
         i = 0
         f_line = r1.readline()
@@ -366,12 +491,12 @@ def create_16s_only_fastq(
                 r_quality = r2.readline().strip()
 
             # note that 16s primers must be present in both R1 and R2 reads
-            r1_primer_start = find_16s_r1_primer_start(f_seq, fwd_primer, max_mm)
-            if r1_primer_start is not None and check_primer_match_seq(
-                    r_seq, rev_primer, max_shift, max_mm, primer_start_num):
+            primer_coordinates = locate_16s_primers(
+                f_seq, r_seq, fwd_primer, rev_primer, max_shift, max_mm, primer_start_num)
+            if primer_coordinates is not None:
                 record = (i, id_f, id_r, f_seq, r_seq, f_quality, r_quality)
                 _write_16s_record(
-                    record, r1_primer_start, fwd_primer, rev_primer, primer_start_num,
+                    record, primer_coordinates, fwd_primer, rev_primer, primer_start_num,
                     only_16s_r1, only_16s_r2, kraken_only_16s_r1,
                     kraken_only_16s_r2, manifest,
                 )

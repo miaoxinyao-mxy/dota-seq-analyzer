@@ -12,6 +12,7 @@ from typing import Any
 
 import pandas as pd
 
+from helper_functions import parse_16s_manifest_header
 from algorithm_config import (
     ASV_FINAL_MIN_CELL_COUNT,
     ASV_FINAL_MIN_CELL_FRACTION,
@@ -72,12 +73,12 @@ def _count_lines(path: str | Path) -> int:
 def _read_stagger_counts(path: str | Path) -> Counter:
     counts = Counter()
     with open(path, encoding="utf-8") as handle:
-        header = handle.readline().rstrip("\n")
-        if header != "read_index\tread_id\tr1_primer_start":
-            raise ValueError(f"Invalid 16S manifest header: {header!r}")
+        # 2026-12-03: Accept the coordinate manifest and the legacy start-only manifest.
+        # Reason: stagger counts use only the R1 primer start, column 3 in both formats.
+        columns = parse_16s_manifest_header(handle.readline())
         for line in handle:
             values = line.rstrip("\n").split("\t")
-            if len(values) != 3:
+            if len(values) != len(columns):
                 raise ValueError(f"Invalid 16S manifest row: {line!r}")
             counts[int(values[2])] += 1
     return counts
