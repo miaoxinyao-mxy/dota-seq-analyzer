@@ -7,7 +7,9 @@ import argparse
 import sys
 import multiprocessing
 from typing import List, Dict
-from helper_functions import open_maybe_gzip, ensure_output_directories
+from helper_functions import (
+    open_maybe_gzip, ensure_output_directories, parse_16s_manifest_header,
+)
 from algorithm_config import (
     BARCODE_LENGTH, PRIMER_MAX_MISMATCHES, PRIMER_MAX_SHIFT, R2_PRIMER_START,
 )
@@ -188,10 +190,9 @@ class Ordered16SManifest:
     """Stream ordered 16S identities and primer starts alongside the source FASTQ."""
 
     def __init__(self, manifest_file):
-        header = manifest_file.readline().rstrip("\n")
-        expected = "read_index\tread_id\tr1_primer_start"
-        if header != expected:
-            raise ValueError(f"Invalid 16S manifest header: {header!r}")
+        # 2026-12-03: Accept the coordinate manifest and the legacy start-only manifest.
+        # Reason: packets need only the R1 primer start, which both formats keep in column 3.
+        self.columns = parse_16s_manifest_header(manifest_file.readline())
         self.manifest_file = manifest_file
         self.next_entry = self._read_entry()
 
@@ -200,7 +201,7 @@ class Ordered16SManifest:
         if line == "":
             return None
         fields = line.rstrip("\n").split("\t")
-        if len(fields) != 3:
+        if len(fields) != len(self.columns):
             raise ValueError(f"Invalid 16S manifest row: {line.rstrip()!r}")
         return int(fields[0]), fields[1], int(fields[2])
 

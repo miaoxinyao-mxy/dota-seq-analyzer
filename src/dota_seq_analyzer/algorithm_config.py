@@ -11,6 +11,10 @@ PRIMER_MAX_SHIFT = 4
 PRIMER_MAX_MISMATCHES = 4
 R2_PRIMER_START = 42
 VALID_16S_R1_STARTS = tuple(range(10))
+# 2026-12-03: Locate the R2 linker separately from the 16S-R primer.
+# Reason: the linker gives barcode length for QC only; 16S cores are anchored to the primer ends.
+R2_LINKER_SEQUENCE = "TCCATCTCATCCCTGCGTGTCA"
+R2_LINKER_MAX_INDEL = 2
 
 # Barcode clustering and taxonomy filtering
 BARCODE_MAX_SHIFT = 1

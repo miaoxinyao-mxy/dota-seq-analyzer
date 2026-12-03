@@ -5,6 +5,23 @@ import os
 from typing import Dict, List
 
 
+# 2026-12-03: Record 16S primer end coordinates and R2 linker QC in the 16S manifest.
+# Reason: ASV cores are anchored to the primer ends found upstream; legacy manifests remain readable.
+SIXTEEN_S_MANIFEST_LEGACY_COLUMNS = ("read_index", "read_id", "r1_primer_start")
+SIXTEEN_S_MANIFEST_COLUMNS = SIXTEEN_S_MANIFEST_LEGACY_COLUMNS + (
+    "r1_primer_end", "r2_primer_start", "r2_primer_end",
+    "r2_barcode_length", "r2_linker_edits",
+)
+
+
+def parse_16s_manifest_header(header_line: str) -> tuple:
+    """Return the manifest columns for a current or legacy 16S manifest header."""
+    columns = tuple(header_line.rstrip("\n").split("\t"))
+    if columns not in (SIXTEEN_S_MANIFEST_COLUMNS, SIXTEEN_S_MANIFEST_LEGACY_COLUMNS):
+        raise ValueError(f"Invalid 16S manifest header: {header_line.rstrip()!r}")
+    return columns
+
+
 # 2026-08-10: Create parent directories for every command-line output path.
 # Reason: DoTA-Seq Analyzer separates temporary, report, and figure files without requiring manual mkdir commands.
 def ensure_output_directories(*output_paths: str) -> None:

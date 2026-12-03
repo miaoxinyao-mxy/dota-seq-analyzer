@@ -53,11 +53,16 @@ class StaggerAware16STests(unittest.TestCase):
                 r1, r2, "I" * len(r1), "I" * len(r2),
             )
             extract._write_16s_record(
-                record, expected_start, FWD_16S, REV_16S, 42,
+                record, (expected_start, expected_start + len(FWD_16S), 42, 68, 20, 0),
+                FWD_16S, REV_16S, 42,
                 outputs[0], outputs[1], outputs[2], outputs[3], outputs[4],
             )
             kraken_sequences.append(outputs[2].getvalue().splitlines()[1])
-            asv_cores.append(asv.extract_core(r1, r2, expected_start))
+            r1_primer_end, _ = extract.locate_16s_r1_primer_end(
+                r1, FWD_16S, expected_start, max_mm=0)
+            r1_offset, r2_offset = asv.core_offsets(FWD_16S, REV_16S)
+            asv_cores.append(asv.extract_core(
+                r1, r2, r1_primer_end + r1_offset, 42 + len(REV_16S) + r2_offset))
 
         self.assertEqual([INSERT] * len(STAGGERS), kraken_sequences)
         self.assertEqual(1, len(set(asv_cores)))
@@ -112,7 +117,10 @@ class StaggerAware16STests(unittest.TestCase):
             initargs=(FWD_16S, REV_16S, 4, 0, 42),
         ) as pool:
             _, starts = pool.map(extract._classify_16s_chunk, [extraction_records])[0]
-        self.assertEqual(list(STAGGERS), starts)
+        self.assertEqual(list(STAGGERS), [coordinates[0] for coordinates in starts])
+        self.assertEqual([start + len(FWD_16S) for start in STAGGERS],
+                         [coordinates[1] for coordinates in starts])
+        self.assertEqual({(42, 68)}, {coordinates[2:4] for coordinates in starts})
 
         primers = [
             "Primer,F,R,Mode\n",
