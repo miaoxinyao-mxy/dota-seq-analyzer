@@ -10,6 +10,7 @@ from typing import List, Dict
 from helper_functions import (
     open_maybe_gzip, ensure_output_directories, parse_16s_manifest_header,
 )
+from target_artifacts import is_linker_junction_artifact, target_primers
 from algorithm_config import (
     BARCODE_LENGTH, PRIMER_MAX_MISMATCHES, PRIMER_MAX_SHIFT, R2_PRIMER_START,
 )
@@ -227,6 +228,18 @@ class Ordered16SManifest:
             raise ValueError("16S manifest contains reads not found in the FASTQ")
 
 
+# 2026-12-10: Move linker-junction artifacts (primer + linker, no target insert) to unclassified before counting.
+# Reason: they pass primer matching on both primers but carry no target sequence (see target_artifacts.py).
+def _reclassify_artifact(gene, f_seq, r_seq, primer_records, max_shift, primer_start_num, unmatched_gene, artifact_counts):
+    if gene == "16s" or gene == unmatched_gene:
+        return gene
+    fwd_primer, rev_primer = target_primers(gene, primer_records)
+    if is_linker_junction_artifact(f_seq, r_seq, fwd_primer, rev_primer, max_shift, primer_start_num):
+        artifact_counts[gene.index(1)] += 1
+        return list(unmatched_gene)
+    return gene
+
+
 def _initialize_primer_worker(primers, primers_to_genes_dict, primer_records, max_shift, max_mm, primer_start_num):
     global _PRIMER_WORKER_CONFIG
     _PRIMER_WORKER_CONFIG = (primers, primers_to_genes_dict, primer_records, max_shift, max_mm, primer_start_num)
@@ -288,6 +301,7 @@ def _generate_packets_parallel(
     out_unclassified_packet_filename, out_arg_rev_fastq, out_unclassified_rev_fastq,
     analysis_workers):
     unmatched_gene = [0] * max(0, len(primers) - 2)
+    artifact_counts = [0] * len(unmatched_gene)
     with open_maybe_gzip(fwd_fastq_filename, "r") as fwd_file, open_maybe_gzip(rev_fastq_filename, "r") as rev_file, open(manifest_filename, "r") as manifest_file, open(kraken_output_filename or os.devnull, "r") as taxonomy_file, open(out_16s_packet_filename, "w") as out_16s_packet_file, open(out_unclassified_packet_filename, "w") as out_unclassified_packet_file, open(out_arg_packet_filename, "w") as out_arg_packet_file, open(out_arg_rev_fastq, "w") as out_arg_rev_fastq_file, open(out_unclassified_rev_fastq, "w") as out_unclassified_rev_fastq_file:
         t_line = taxonomy_file.readline()
         manifest = Ordered16SManifest(manifest_file)
@@ -298,6 +312,7 @@ def _generate_packets_parallel(
                     i, id_f_unparsed, id_r_unparsed, id_f, f_seq, r_seq, r_quality, _ = record
                     barcode = r_seq[0:barcode_len]
                     taxonomy = None
+                    gene = _reclassify_artifact(gene, f_seq, r_seq, primer_records, max_shift, primer_start_num, unmatched_gene, artifact_counts)
                     if gene == "16s":
                         # 2026-12-10: OTU mode runs without Kraken2; 16S packets then carry taxonomy null.
                         if kraken_output_filename is not None:
@@ -314,6 +329,7 @@ def _generate_packets_parallel(
                     else:
                         out_arg_packet_file.write(format_packet(id_f, barcode, gene, taxonomy) + "\n")
                         out_arg_rev_fastq_file.write(f"{id_r_unparsed}\n{r_seq}\n+\n{r_quality}\n")
+    return artifact_counts
 
 
 def generate_packets(
@@ -321,7 +337,8 @@ def generate_packets(
     manifest_filename: str, kraken_output_filename: str, report_filename: str,
     barcode_len: int, max_shift: int, max_mm: int, primer_start_num: int,
     out_16s_packet_filename: str, out_arg_packet_filename: str, out_unclassified_packet_filename: str,
-    out_arg_rev_fastq: str, out_unclassified_rev_fastq: str, analysis_workers: int = 1
+    out_arg_rev_fastq: str, out_unclassified_rev_fastq: str, analysis_workers: int = 1,
+    artifact_stats_json: str = None,
     ):
     """
     Generates json-like "packets" of data (including barcode, gene, and taxonomy) for each read ID.
@@ -342,14 +359,16 @@ def generate_packets(
     if analysis_workers < 1:
         raise ValueError("analysis_workers must be at least 1")
     if analysis_workers > 1:
-        _generate_packets_parallel(
+        artifact_counts = _generate_packets_parallel(
             fwd_fastq_filename, rev_fastq_filename, manifest_filename,
             kraken_output_filename, tax_nodes_lists,
             primers, primers_to_genes_dict, primer_records, barcode_len, max_shift, max_mm,
             primer_start_num, out_16s_packet_filename, out_arg_packet_filename,
             out_unclassified_packet_filename, out_arg_rev_fastq, out_unclassified_rev_fastq,
             analysis_workers)
+        _write_artifact_stats(artifact_stats_json, primers, artifact_counts)
         return
+    artifact_counts = [0] * len(unmatched_gene)
 
         
     with open_maybe_gzip(fwd_fastq_filename, 'r') as fwd_file, \
@@ -395,6 +414,7 @@ def generate_packets(
                 primers, f_seq, r_seq, max_shift, max_mm, primer_start_num,
                 primers_to_genes_dict, primer_records, skip_16s=True)
             taxonomy = None
+            gene = _reclassify_artifact(gene, f_seq, r_seq, primer_records, max_shift, primer_start_num, unmatched_gene, artifact_counts)
             
             # create packet and append to appropriate list, based on general group of gene
             if gene == "16s" and kraken_output_filename is not None:
@@ -434,6 +454,19 @@ def generate_packets(
             if i % 1000 == 0:
                 print(f"Processed {i//1000},000 reads")
         manifest.assert_finished()
+    _write_artifact_stats(artifact_stats_json, primers, artifact_counts)
+
+
+def _write_artifact_stats(path, primers, artifact_counts):
+    """Per-target counts of linker-junction artifact reads moved to unclassified."""
+    names = [line.strip().split(",")[0] for line in primers[2:]]
+    print(f"Linker-junction artifact reads moved to unclassified: {sum(artifact_counts)}")
+    if path:
+        ensure_output_directories(path)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"linker_junction_artifact_reads": sum(artifact_counts),
+                       "by_target": dict(zip(names, artifact_counts))}, handle, indent=2)
+            handle.write("\n")
 
 def main():
     parser = argparse.ArgumentParser()
@@ -462,6 +495,7 @@ def main():
     parser.add_argument("--unclassified_packet_filename", type=str, default="tmp/packets_unclassified")
     parser.add_argument("--arg_r2_fastq", type=str, default="tmp/arg_R2.fastq")
     parser.add_argument("--unclassified_r2_fastq", type=str, default="tmp/unclassified_R2.fastq")
+    parser.add_argument("--artifact_stats_json", type=str, default="tmp/target_artifact_stats.json")
 
     args = parser.parse_args()
     if args.analysis_workers < 1:
@@ -501,7 +535,8 @@ def main():
         args.r1_16s_manifest, args.kraken_output, args.kraken_report,
         args.barcode_len, args.max_shift_primer, args.max_mm_primer, args.primer_start_num,
         args._16s_packet_filename, args.arg_packet_filename, args.unclassified_packet_filename,
-        args.arg_r2_fastq, args.unclassified_r2_fastq, args.analysis_workers
+        args.arg_r2_fastq, args.unclassified_r2_fastq, args.analysis_workers,
+        args.artifact_stats_json,
     )
 
 if __name__ == "__main__":
