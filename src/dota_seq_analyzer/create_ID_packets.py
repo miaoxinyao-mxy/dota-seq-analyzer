@@ -288,7 +288,7 @@ def _generate_packets_parallel(
     out_unclassified_packet_filename, out_arg_rev_fastq, out_unclassified_rev_fastq,
     analysis_workers):
     unmatched_gene = [0] * max(0, len(primers) - 2)
-    with open_maybe_gzip(fwd_fastq_filename, "r") as fwd_file, open_maybe_gzip(rev_fastq_filename, "r") as rev_file, open(manifest_filename, "r") as manifest_file, open(kraken_output_filename, "r") as taxonomy_file, open(out_16s_packet_filename, "w") as out_16s_packet_file, open(out_unclassified_packet_filename, "w") as out_unclassified_packet_file, open(out_arg_packet_filename, "w") as out_arg_packet_file, open(out_arg_rev_fastq, "w") as out_arg_rev_fastq_file, open(out_unclassified_rev_fastq, "w") as out_unclassified_rev_fastq_file:
+    with open_maybe_gzip(fwd_fastq_filename, "r") as fwd_file, open_maybe_gzip(rev_fastq_filename, "r") as rev_file, open(manifest_filename, "r") as manifest_file, open(kraken_output_filename or os.devnull, "r") as taxonomy_file, open(out_16s_packet_filename, "w") as out_16s_packet_file, open(out_unclassified_packet_filename, "w") as out_unclassified_packet_file, open(out_arg_packet_filename, "w") as out_arg_packet_file, open(out_arg_rev_fastq, "w") as out_arg_rev_fastq_file, open(out_unclassified_rev_fastq, "w") as out_unclassified_rev_fastq_file:
         t_line = taxonomy_file.readline()
         manifest = Ordered16SManifest(manifest_file)
         chunks = enumerate(_read_primer_chunks(fwd_file, rev_file, manifest))
@@ -299,12 +299,14 @@ def _generate_packets_parallel(
                     barcode = r_seq[0:barcode_len]
                     taxonomy = None
                     if gene == "16s":
-                        assert t_line != "", f"Taxonomy file does not have another line to match the 16s read on line {i*4 + 1} of fastq file"
-                        id_t = t_line.split("\t")[1]
-                        id_r = id_r_unparsed.split(" ")[0].strip("@")
-                        assert id_r == id_t, f"ID from fastq file and kraken output file do not match on line {i*4 + 1} of kraken output file"
-                        taxonomy = determine_16s_taxonomy(t_line, tax_nodes_lists)
-                        t_line = taxonomy_file.readline()
+                        # 2026-12-10: OTU mode runs without Kraken2; 16S packets then carry taxonomy null.
+                        if kraken_output_filename is not None:
+                            assert t_line != "", f"Taxonomy file does not have another line to match the 16s read on line {i*4 + 1} of fastq file"
+                            id_t = t_line.split("\t")[1]
+                            id_r = id_r_unparsed.split(" ")[0].strip("@")
+                            assert id_r == id_t, f"ID from fastq file and kraken output file do not match on line {i*4 + 1} of kraken output file"
+                            taxonomy = determine_16s_taxonomy(t_line, tax_nodes_lists)
+                            t_line = taxonomy_file.readline()
                         out_16s_packet_file.write(format_packet(id_f, barcode, gene, taxonomy) + "\n")
                     elif gene == unmatched_gene:
                         out_unclassified_packet_file.write(format_packet(id_f, barcode, gene, taxonomy) + "\n")
@@ -329,7 +331,7 @@ def generate_packets(
     """
 
     # preliminary steps
-    tax_nodes_lists = create_taxonomy_tree(report_filename)
+    tax_nodes_lists = create_taxonomy_tree(report_filename) if report_filename is not None else None
     with open(primers_filename, 'r') as primers_file: # csv file
         primers = primers_file.readlines()
     # 2026-09-04: Parse primer rows once before processing reads.
@@ -353,7 +355,7 @@ def generate_packets(
     with open_maybe_gzip(fwd_fastq_filename, 'r') as fwd_file, \
     open_maybe_gzip(rev_fastq_filename, 'r') as rev_file, \
     open(manifest_filename, 'r') as manifest_file, \
-    open(kraken_output_filename, 'r') as taxonomy_file, \
+    open(kraken_output_filename or os.devnull, 'r') as taxonomy_file, \
     open(out_16s_packet_filename, 'w') as out_16s_packet_file, \
     open(out_unclassified_packet_filename, 'w') as out_unclassified_packet_file, \
     open(out_arg_packet_filename, 'w') as out_arg_packet_file, \
@@ -395,7 +397,7 @@ def generate_packets(
             taxonomy = None
             
             # create packet and append to appropriate list, based on general group of gene
-            if gene == "16s":
+            if gene == "16s" and kraken_output_filename is not None:
                 # determine taxonomy for 16s reads
                 # make sure there is another line of info in taxonomy file
                 assert t_line != "", f"Taxonomy file does not have another line to match the 16s read on line {i*4 + 1} of fastq file"
@@ -408,6 +410,10 @@ def generate_packets(
                 t_line = taxonomy_file.readline()
                 
                 # note that id_f, id_r, & id_t can be used interchangeably, because we already asserted that they're all equal
+                out_16s_packet_file.write(format_packet(id_f, barcode, gene, taxonomy) + "\n")
+
+            # 2026-12-10: OTU mode runs without Kraken2; 16S packets then carry taxonomy null.
+            elif gene == "16s":
                 out_16s_packet_file.write(format_packet(id_f, barcode, gene, taxonomy) + "\n")
 
             # 2026-08-10: Derive the unmatched vector from the input primer panel.
@@ -439,8 +445,9 @@ def main():
     parser.add_argument("--r2_fastq", type=str, required=True)
     parser.add_argument("--primers_filename", type=str, required=True)
     parser.add_argument("--r1_16s_manifest", type=str, required=True)
-    parser.add_argument("--kraken_output", type=str, required=True)
-    parser.add_argument("--kraken_report", type=str, required=True)
+    # 2026-12-10: Kraken2 files are optional; OTU mode (no Kraken2) omits both.
+    parser.add_argument("--kraken_output", type=str)
+    parser.add_argument("--kraken_report", type=str)
     parser.add_argument("--max_shift_primer", type=int, default=PRIMER_MAX_SHIFT)
     parser.add_argument("--max_mm_primer", type=int, default=PRIMER_MAX_MISMATCHES)
     parser.add_argument("--primer_start_num", type=int, default=R2_PRIMER_START)
@@ -480,10 +487,12 @@ def main():
     if not os.path.exists(args.r1_16s_manifest):
         print(f"❌ Error: input file not found: {args.r1_16s_manifest}")
         sys.exit(1)
-    if not os.path.exists(args.kraken_output):
+    if (args.kraken_output is None) != (args.kraken_report is None):
+        parser.error("--kraken_output and --kraken_report must be given together")
+    if args.kraken_output is not None and not os.path.exists(args.kraken_output):
         print(f"❌ Error: input file not found: {args.kraken_output}")
         sys.exit(1)
-    if not os.path.exists(args.kraken_report):
+    if args.kraken_report is not None and not os.path.exists(args.kraken_report):
         print(f"❌ Error: input file not found: {args.kraken_report}")
         sys.exit(1)
 

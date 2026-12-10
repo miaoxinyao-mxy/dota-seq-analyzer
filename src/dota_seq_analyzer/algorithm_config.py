@@ -57,3 +57,31 @@ TARGET_R1_START = 30
 TARGET_R1_END = 120
 TARGET_R2_START = 70
 TARGET_R2_END = 120
+
+# 2026-12-10: OTU cell typing (default) - 97% VSEARCH OTUs, Layer-1 cell QC, GreenGenes2 naming.
+# Reason: replaces exact ASVs + Kraken2/MLE cell filtering; ASV mode stays available via --typing-method asv.
+DEFAULT_TYPING_METHOD = "otu"
+OTU_IDENTITY = 0.97                   # vsearch --id for clustering and read-to-OTU mapping
+OTU_BUILD_MIN_16S_READS = 5           # barcodes with MORE than this many 16S reads define the OTUs
+OTU_BUILD_MIN_UNIQUE_SIZE = 2         # singleton cores are not used to define OTUs
+OTU_MAP_MAXACCEPTS = 8
+OTU_MAP_MAXREJECTS = 64
+# Layer-1 cell QC
+OTU_MIN_CONCORDANT_READS = 3          # >= 3 16S reads, all assigned to one OTU (100% concordance)
+OTU_MIN_TOTAL_BARCODE_READS = 10      # 16S + target + unclassified reads must be MORE than this
+# Unclassified-read check: a cell fails when any unclassified 16S read carries >= OTU_UNCLASSIFIED_OTHER_KMERS
+# 21-mers specific to another main OTU.
+OTU_UNCLASSIFIED_KMER = 21
+OTU_UNCLASSIFIED_MIN_16S_KMERS = 10
+OTU_UNCLASSIFIED_OTHER_KMERS = 25
+OTU_UNCLASSIFIED_REF_MIN_READS = 10
+OTU_UNCLASSIFIED_REF_MIN_CELLS = 8
+OTU_UNCLASSIFIED_MAX_REF_OTUS = 8
+OTU_UNCLASSIFIED_REF_CELLS = 400
+OTU_UNCLASSIFIED_REF_READS_PER_CELL = 10
+OTU_UNCLASSIFIED_SPECIFIC_FRACTION = 0.30
+OTU_UNCLASSIFIED_ABSENT_FRACTION = 0.02
+OTU_UNCLASSIFIED_SEED = 1
+# GreenGenes2 naming of OTU centroids (R1 and R2 cores matched separately; genus-level consensus)
+OTU_TAXONOMY_MIN_IDENTITY = 0.94
+OTU_TAXONOMY_MAXHITS = 2000

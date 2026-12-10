@@ -76,6 +76,13 @@ def main() -> None:
         help="Preserve computational intermediate files after a successful run",
     )
     parser.add_argument("--taxonomy-db", help="Extracted Kraken2 taxonomy database directory")
+    # 2026-12-10: Choose the 16S cell-typing method; OTU is the default, ASV is the original method.
+    # Reason: otu = 97% VSEARCH OTUs + Layer-1 cell QC + GreenGenes2 names (no Kraken2/MLE);
+    # asv = exact ASVs with Kraken2 + MLE cell filtering (unchanged). Downstream steps are shared.
+    parser.add_argument(
+        "--typing-method", choices=("otu", "asv"), default=config.DEFAULT_TYPING_METHOD,
+        help="16S cell typing: otu (97%% OTUs, GreenGenes2 names; default) or asv (Kraken2 + MLE + ASVs)")
+    parser.add_argument("--vsearch", default="vsearch", help="VSEARCH executable for --typing-method otu (default: vsearch on PATH)")
     # 2026-08-28: Expose the Stage 2 threshold in the public CLI.
     # Reason: users can control low-count taxon filtering without a separate skip flag.
     parser.add_argument("--min-cells-per-taxon", type=int, default=10, help="Minimum cells required per taxon; 0 disables Stage 2 filtering (default: 10)")
@@ -107,6 +114,15 @@ def main() -> None:
         else _find_project_database("database/mnt/workspace2/jamie/ref/k2__gg2")
     )
     reference = Path(args.reference).expanduser().resolve() if args.reference else None
+    otu_mode = args.typing_method == "otu"
+    vsearch = None
+    if otu_mode:
+        vsearch = shutil.which(args.vsearch)
+        if vsearch is None:
+            parser.error(f"VSEARCH not found: {args.vsearch} (required for --typing-method otu)")
+        for required in ("library/seqs.fna", "taxonomy/names.dmp", "taxonomy/nodes.dmp"):
+            if not (taxonomy_db / required).is_file():
+                parser.error(f"taxonomy database lacks {required} (required for --typing-method otu)")
     if not taxonomy_db.is_dir():
         parser.error(
             "taxonomy database not found; extract database/dota-seq-analyzer-taxonomy-db.tar.gz "
@@ -207,6 +223,23 @@ def main() -> None:
         },
     }
 
+    if otu_mode:
+        runtime_config["parameters"]["cell_typing"] = {
+            "method": "otu",
+            "vsearch": vsearch,
+            "otu_identity": config.OTU_IDENTITY,
+            "otu_build_minimum_16s_reads_exclusive": config.OTU_BUILD_MIN_16S_READS,
+            "otu_build_minimum_unique_size": config.OTU_BUILD_MIN_UNIQUE_SIZE,
+            "minimum_concordant_16s_reads": config.OTU_MIN_CONCORDANT_READS,
+            "required_otu_concordance": 1.0,
+            "minimum_total_barcode_reads_exclusive": config.OTU_MIN_TOTAL_BARCODE_READS,
+            "unclassified_other_otu_kmers": config.OTU_UNCLASSIFIED_OTHER_KMERS,
+            "unclassified_kmer_length": config.OTU_UNCLASSIFIED_KMER,
+            "taxonomy": "GreenGenes2 vsearch match, genus-level consensus",
+            "taxonomy_minimum_identity": config.OTU_TAXONOMY_MIN_IDENTITY,
+            "kraken2_and_mle": "not run",
+        }
+
     for directory in (
         output_dir,
         output_dir / "tmp",
@@ -276,24 +309,30 @@ def main() -> None:
         ],
         output_dir,
     )
-    _run_step(
-        "Classify taxonomy reads",
-        [
-            "kraken2",
-            "--db",
-            str(taxonomy_db),
-            "--threads",
-            str(args.analysis_workers),
-            "--paired",
-            "tmp/kraken_R1.fastq",
-            "tmp/kraken_R2.fastq",
-            "--output",
-            "tmp/kraken.output",
-            "--report",
-            "tmp/kraken.report",
-        ],
-        output_dir,
-    )
+    if not otu_mode:
+        _run_step(
+            "Classify taxonomy reads",
+            [
+                "kraken2",
+                "--db",
+                str(taxonomy_db),
+                "--threads",
+                str(args.analysis_workers),
+                "--paired",
+                "tmp/kraken_R1.fastq",
+                "tmp/kraken_R2.fastq",
+                "--output",
+                "tmp/kraken.output",
+                "--report",
+                "tmp/kraken.report",
+            ],
+            output_dir,
+        )
+    # 2026-12-10: OTU mode does not run Kraken2, so packets carry no Kraken2 taxonomy.
+    kraken_packet_args = [] if otu_mode else [
+        "--kraken_output", "tmp/kraken.output",
+        "--kraken_report", "tmp/kraken.report",
+    ]
     _run_step(
         "Assign read packets",
         [
@@ -307,10 +346,7 @@ def main() -> None:
             str(primers),
             "--r1_16s_manifest",
             "tmp/16s_r1_primer_starts.tsv",
-            "--kraken_output",
-            "tmp/kraken.output",
-            "--kraken_report",
-            "tmp/kraken.report",
+            *kraken_packet_args,
             "--max_shift_primer", str(config.PRIMER_MAX_SHIFT),
             "--max_mm_primer", str(config.PRIMER_MAX_MISMATCHES),
             "--primer_start_num", str(config.R2_PRIMER_START),
@@ -365,33 +401,56 @@ def main() -> None:
             "--min_noise_reads", str(config.MLE_MIN_NOISE_READS),
             "--noise_cutoff_ratio", str(config.MLE_NOISE_CUTOFF_RATIO),
             "--stats_json", "tmp/barcode_filter_stats.json",
+            *(["--skip_taxonomy"] if otu_mode else []),
         ],
         output_dir,
     )
-    _run_step(
-        "Type and filter cell sequence variants",
-        [
-            python,
-            script("asv_typing_revised.py"),
-            "--barcode_summary_tsv",
-            "tmp/barcode_summary.tsv",
-            "--b_with_ids",
-            "tmp/b_with_ids.txt",
-            "--r1_16s_fastq",
-            "tmp/only_16s_R1.fastq",
-            "--r2_16s_fastq",
-            "tmp/only_16s_R2.fastq",
-            "--r1_16s_manifest",
-            "tmp/16s_r1_primer_starts.tsv",
-            "--primers_file",
-            str(primers),
-            "--candidate_asv_barcode_summary_tsv",
-            "tmp/candidate_asv_barcode_summary.tsv",
-            "--filter_corrupted", "false",
-            "--stats_json", "tmp/asv_stats.json",
-        ],
-        output_dir,
-    )
+    if otu_mode:
+        _run_step(
+            "Type cells by 97% OTU and GreenGenes2",
+            [
+                python,
+                script("otu_typing.py"),
+                "--unfiltered_barcode_summary_tsv", "tmp/unfiltered_barcode_summary.tsv",
+                "--b_with_ids", "tmp/b_with_ids.txt",
+                "--r1_16s_fastq", "tmp/only_16s_R1.fastq",
+                "--r2_16s_fastq", "tmp/only_16s_R2.fastq",
+                "--r1_16s_manifest", "tmp/16s_r1_primer_starts.tsv",
+                "--filtered_r1_fastq", str(filtered_r1),
+                "--unclassified_r2_fastq", "tmp/unclassified_R2.fastq",
+                "--primers_file", str(primers),
+                "--taxonomy_db", str(taxonomy_db),
+                "--vsearch", vsearch,
+                "--threads", str(args.analysis_workers),
+                "--stats_json", "tmp/asv_stats.json",
+            ],
+            output_dir,
+        )
+    else:
+        _run_step(
+            "Type and filter cell sequence variants",
+            [
+                python,
+                script("asv_typing_revised.py"),
+                "--barcode_summary_tsv",
+                "tmp/barcode_summary.tsv",
+                "--b_with_ids",
+                "tmp/b_with_ids.txt",
+                "--r1_16s_fastq",
+                "tmp/only_16s_R1.fastq",
+                "--r2_16s_fastq",
+                "tmp/only_16s_R2.fastq",
+                "--r1_16s_manifest",
+                "tmp/16s_r1_primer_starts.tsv",
+                "--primers_file",
+                str(primers),
+                "--candidate_asv_barcode_summary_tsv",
+                "tmp/candidate_asv_barcode_summary.tsv",
+                "--filter_corrupted", "false",
+                "--stats_json", "tmp/asv_stats.json",
+            ],
+            output_dir,
+        )
     _run_step(
         "Filter target background",
         [
