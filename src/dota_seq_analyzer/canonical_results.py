@@ -23,7 +23,8 @@ TAXONOMY_RANKS = {
     "R1": "domain", "P": "phylum", "C": "class", "O": "order",
     "F": "family", "G": "genus", "S": "species",
 }
-FINAL_ASV_STATUSES = {"single_ASV", "corrupted_single_ASV"}
+# 2026-12-10: single_OTU is the passing status of OTU mode (--typing-method otu).
+FINAL_ASV_STATUSES = {"single_ASV", "corrupted_single_ASV", "single_OTU"}
 ASSIGNMENT_TYPES = {
     "filtered_out", "detected", "sequence_unresolved", "sequence_cluster",
 }
@@ -679,7 +680,13 @@ def _validate_run_summary_schema(run_summary: dict) -> set[str]:
         "target_background_filtering": {"alpha"},
         "target_sequence_reconstruction": {"performed", "maximum_shift", "maximum_mismatches", "alpha", "r1_start", "r1_end", "r2_start", "r2_end", "include_all_targets", "mle"},
     }
-    _require_keys(parameters, {"analysis_workers", *parameter_shapes}, set(), "parameters")
+    # 2026-12-10: OTU-mode runs record their typing settings in the optional cell_typing section.
+    _require_keys(parameters, {"analysis_workers", *parameter_shapes}, {"cell_typing"}, "parameters")
+    if "cell_typing" in parameters:
+        _require(
+            isinstance(parameters["cell_typing"], dict)
+            and parameters["cell_typing"].get("method") in {"otu", "asv"},
+            "Invalid cell typing parameters")
     _require(
         isinstance(parameters["analysis_workers"], int)
         and not isinstance(parameters["analysis_workers"], bool)
@@ -863,7 +870,8 @@ def validate_canonical(
         _require(asv["schema_version"] == SCHEMA_VERSION and asv["record_type"] == "asv", "Invalid ASV record")
         _require(asv["run_id"] == run_id, "ASV run ID mismatch")
         asv_id = asv["asv_id"]
-        _require(isinstance(asv_id, str) and asv_id.startswith("ASV_") and asv_id[4:].isdigit() and int(asv_id[4:]) > 0, f"Invalid ASV ID {asv_id}")
+        # 2026-12-10: OTU mode uses OTU_<n> identifiers in the same records.
+        _require(isinstance(asv_id, str) and asv_id[:4] in {"ASV_", "OTU_"} and asv_id[4:].isdigit() and int(asv_id[4:]) > 0, f"Invalid ASV ID {asv_id}")
         _require(asv_id not in asv_ids, f"Duplicate ASV ID {asv_id}")
         asv_ids.add(asv_id)
         _require_keys(asv["core_sequence"], {"r1", "r2"}, set(), f"ASV sequence {asv_id}")

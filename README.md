@@ -23,6 +23,13 @@ The bundled GreenGenes2-based Kraken2 taxonomy database is tracked with Git LFS,
 extracted by the command above, and discovered automatically by the pipeline.
 Use `--taxonomy-db` only to select a different extracted Kraken2 database.
 
+## Cell typing
+
+By default (`--typing-method otu`) each cell is typed by 97% 16S OTUs built with
+VSEARCH and named at genus level from the GreenGenes2 sequences in the bundled
+database; Kraken2 is not run. Use `--typing-method asv` for the original
+Kraken2 + ASV typing. If VSEARCH is not on `PATH`, give it with `--vsearch`.
+
 If your interactive shell has already been initialized for Conda, you may
 optionally run `conda activate dota-seq-analyzer` before using the software.
 

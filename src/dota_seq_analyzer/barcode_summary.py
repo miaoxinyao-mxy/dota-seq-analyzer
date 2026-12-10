@@ -43,25 +43,30 @@ def find_arg_data(packet_list: List[Dict], num_arg_genes: int):
 # 2026-08-28: Added the configurable Stage 2 threshold at the end of the signature.
 # Reason: preserve existing positional callers while exposing the new numeric control.
 
-def _initialize_barcode_worker(packet_indexes, num_arg_genes, analysis_params):
+def _initialize_barcode_worker(packet_indexes, num_arg_genes, analysis_params, skip_taxonomy=False):
     """Initialize read-only packet indexes and analysis settings once per worker."""
     global _BARCODE_WORKER_CONFIG
-    _BARCODE_WORKER_CONFIG = (packet_indexes, num_arg_genes, analysis_params)
+    _BARCODE_WORKER_CONFIG = (packet_indexes, num_arg_genes, analysis_params, skip_taxonomy)
+
+
+# 2026-12-10: OTU mode (no Kraken2) counts 16S reads only; taxonomy comes from OTU typing.
+# Reason: the taxonomy MLE needs Kraken2 read labels, which OTU mode does not produce.
+def analyze_16s_packets(_16s_packet_list, analysis_params, skip_taxonomy=False):
+    """Return (total 16S reads, technical noise, taxonomy, confidence, contamination)."""
+    if skip_taxonomy:
+        return len(_16s_packet_list), None, None, None, None
+    return parse_and_analyze_perfect_corrected_revised(_16s_packet_list, *analysis_params)
 
 
 def _process_barcode_chunk(lines):
     """Analyze one ordered barcode chunk without writing output files."""
-    (packet_indexes, num_arg_genes, analysis_params) = _BARCODE_WORKER_CONFIG
+    (packet_indexes, num_arg_genes, analysis_params, skip_taxonomy) = _BARCODE_WORKER_CONFIG
     _16s_packet_index, arg_packet_index = packet_indexes
     rows = {}
     for i, line in enumerate(lines):
         barcode, _16s_packet_list, arg_packet_list = get_barcode_packet_lists(
             line, _16s_packet_index, arg_packet_index)
-        (p_match, p_none, p_error, alpha_prior, beta_prior,
-         min_confidence, min_noise_reads, noise_cutoff_ratio) = analysis_params
-        result = parse_and_analyze_perfect_corrected_revised(
-            _16s_packet_list, p_match, p_none, p_error, alpha_prior, beta_prior,
-            min_confidence, min_noise_reads, noise_cutoff_ratio)
+        result = analyze_16s_packets(_16s_packet_list, analysis_params, skip_taxonomy)
         total_16s_reads, technical_noise_count, predicted_taxonomy, confidence, contamination = result
         data_arg = find_arg_data(arg_packet_list, num_arg_genes)
         write_content_tsv_row(
@@ -90,6 +95,7 @@ def _write_barcode_summary_parallel(
     min_16s_reads, max_contam, p_match, p_none, p_error,
     alpha_prior, beta_prior, min_confidence, min_noise_reads,
     noise_cutoff_ratio, min_barcodes, num_arg_genes, analysis_workers,
+    skip_taxonomy=False,
 ):
     """Run barcode analysis in workers and finalize output in the parent."""
     analysis_params = (
@@ -99,7 +105,7 @@ def _write_barcode_summary_parallel(
     with multiprocessing.Pool(
         processes=analysis_workers,
         initializer=_initialize_barcode_worker,
-        initargs=([_16s_packet_index, arg_packet_index], num_arg_genes, analysis_params),
+        initargs=([_16s_packet_index, arg_packet_index], num_arg_genes, analysis_params, skip_taxonomy),
     ) as pool:
         rows = {}
         processed = 0
@@ -114,6 +120,8 @@ def _write_barcode_summary_parallel(
 
     df = pd.DataFrame.from_dict(rows, orient="index", columns=find_column_names(primers_filename))
     df.to_csv(unfiltered_tsv_filename, sep="\t", index_label="Barcode")
+    if skip_taxonomy:
+        return _write_unfiltered_as_filtered(df, tsv_filename)
     # 2026-09-04: Use the returned filtered DataFrame explicitly.
     # Reason: vectorized filtering no longer reconstructs the input object in place.
     filter_stats = {}
@@ -124,6 +132,18 @@ def _write_barcode_summary_parallel(
     return filter_stats
 
 
+# 2026-12-10: OTU mode applies its own Layer-1 cell QC, so the Kraken2 taxonomy filter is not run.
+def _write_unfiltered_as_filtered(df, tsv_filename):
+    df.to_csv(tsv_filename, sep="\t", index_label="Barcode")
+    n = len(df)
+    return {
+        "before_stage1_taxonomy_filter": n,
+        "after_stage1_taxonomy_filter": n,
+        "after_minimum_cells_per_taxon": n,
+        "taxonomy_filter": "skipped",
+    }
+
+
 def write_barcode_summary_to_tsv(b_with_ids_filename: str, 
     _16s_packet_filename: str, arg_packet_filename: str, 
     unfiltered_tsv_filename: str, tsv_filename: str, primers_filename: str,
@@ -131,7 +151,8 @@ def write_barcode_summary_to_tsv(b_with_ids_filename: str,
     p_match: float = MLE_P_MATCH, p_none: float = MLE_P_NONE, p_error: float = MLE_P_ERROR,
     alpha_prior: float = MLE_ALPHA_PRIOR, beta_prior: float = MLE_BETA_PRIOR,
     min_confidence: float = MLE_MIN_CONFIDENCE, min_noise_reads: int = MLE_MIN_NOISE_READS,
-    noise_cutoff_ratio: float = MLE_NOISE_CUTOFF_RATIO, min_barcodes: int = DEFAULT_MIN_CELLS_PER_TAXON, analysis_workers: int = 1):
+    noise_cutoff_ratio: float = MLE_NOISE_CUTOFF_RATIO, min_barcodes: int = DEFAULT_MIN_CELLS_PER_TAXON, analysis_workers: int = 1,
+    skip_taxonomy: bool = False):
     """Obtain and compile all per-cell taxonomic & target gene count data into a single 'barcode summary', and write to a TSV file"""
         
     with open(b_with_ids_filename, 'r') as b_with_ids_file, \
@@ -161,6 +182,7 @@ def write_barcode_summary_to_tsv(b_with_ids_filename: str,
                 min_16s_reads, max_contam, p_match, p_none, p_error,
                 alpha_prior, beta_prior, min_confidence, min_noise_reads,
                 noise_cutoff_ratio, min_barcodes, num_arg_genes, analysis_workers,
+                skip_taxonomy,
             )
 
         # iterate through barcodes, and obtain & compile information for each barcode
@@ -168,9 +190,9 @@ def write_barcode_summary_to_tsv(b_with_ids_filename: str,
         for line in b_with_ids_file:
             barcode, _16s_packet_list, arg_packet_list = get_barcode_packet_lists(line, _16s_packet_index, arg_packet_index)
             total_16s_reads, technical_noise_count, predicted_taxonomy, confidence, contamination \
-            = parse_and_analyze_perfect_corrected_revised(_16s_packet_list, 
-                p_match, p_none, p_error, alpha_prior, beta_prior,
-                min_confidence, min_noise_reads, noise_cutoff_ratio)
+            = analyze_16s_packets(_16s_packet_list,
+                (p_match, p_none, p_error, alpha_prior, beta_prior,
+                 min_confidence, min_noise_reads, noise_cutoff_ratio), skip_taxonomy)
             # 2026-08-10: Pass the primer-derived ARG count into the summary writer.
             # Reason: empty ARG barcodes still need a row with the correct number of columns.
             data_arg = find_arg_data(arg_packet_list, num_arg_genes)
@@ -183,6 +205,8 @@ def write_barcode_summary_to_tsv(b_with_ids_filename: str,
         df = pd.DataFrame.from_dict(rows, orient="index", columns=find_column_names(primers_filename))
         # filter barcodes, and write barcode summary to tsv
         df.to_csv(unfiltered_tsv_filename, sep = "\t", index_label = "Barcode")
+        if skip_taxonomy:
+            return _write_unfiltered_as_filtered(df, tsv_filename)
         # 2026-09-04: Use the returned filtered DataFrame explicitly.
         # Reason: vectorized filtering returns a new frame instead of mutating row-by-row.
         filter_stats = {}
@@ -274,6 +298,8 @@ def main():
     parser.add_argument("--noise_cutoff_ratio", type=float, default=MLE_NOISE_CUTOFF_RATIO)
     parser.add_argument("-@", "--threads", dest="analysis_workers", type=int, default=1, metavar="INT")
     parser.add_argument("--stats_json")
+    # 2026-12-10: OTU mode - count 16S reads only (no Kraken2 labels, no MLE, no taxonomy filter).
+    parser.add_argument("--skip_taxonomy", action="store_true")
 
     args = parser.parse_args()
 
@@ -305,7 +331,7 @@ def main():
         args.min_16s_reads, args.max_contam, 
         args.p_match, args.p_none, args.p_error, args.alpha_prior, args.beta_prior,
         args.min_confidence, args.min_noise_reads, args.noise_cutoff_ratio,
-        args.min_cells_per_taxon, args.analysis_workers)
+        args.min_cells_per_taxon, args.analysis_workers, args.skip_taxonomy)
     if args.stats_json:
         ensure_output_directories(args.stats_json)
         with open(args.stats_json, "w", encoding="utf-8") as handle:

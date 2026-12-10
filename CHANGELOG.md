@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- New default cell typing `--typing-method otu`: 16S cores are clustered into 97% OTUs
+  (VSEARCH) and named with GreenGenes2 (genus level). Each cell must have >=3 16S reads,
+  all assigned to one OTU, no unassigned 16S reads, no other-OTU signal in its
+  unclassified reads, and >10 total reads. Kraken2 and the ASV/MLE steps are skipped.
+  The original ASV mode is unchanged and available with `--typing-method asv`.
+  OTU mode keeps every OTU with >=10 final cells (no 0.5% cell-fraction minimum).
+- Target reads whose R1 and R2 both carry barcode-linker sequence directly next to the
+  primers (primer-linker artifacts with no target insert) are moved to unclassified
+  before target counting, in both modes. Counts per target are written to
+  `tmp/target_artifact_stats.json`. Primer matching is unchanged.
+- Primer-balance figure panels without cells in the plotted range are omitted.
 - 16S ASV cores are anchored to the 16S-F and 16S-R primer ends found by the upstream
   primer matcher (same acceptance rule) instead of fixed read coordinates, so 19/21-nt
   barcodes and primer/linker indels no longer split one sequence into shifted ASVs.

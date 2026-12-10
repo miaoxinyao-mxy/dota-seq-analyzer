@@ -325,6 +325,13 @@ def _render_primer_balance_figure(
     c_palette = ["#EE7032", "#FC8609", "#F5A232", "#F7DD48", "#C4E54C","#8CC860",
             "#6CC860", "#5ACCAA", "#52CECE", "#4DAEEE", "#5877D6", "#C186F1", "#D441D6"]
 
+    # 2026-12-10: Drop targets with no cell inside the plotted ratio range (0.1-1).
+    # Reason: such panels are empty (e.g. TEM in OTU mode: 2 cells, both below 0.1).
+    target_ratios = {
+        target: ratios for target, ratios in target_ratios.items()
+        if any(0.1 <= ratio <= 1 for ratio in ratios)
+    }
+
     # 2026-09-09: Write an explanatory figure when no cells survive to primer-balance plotting.
     # Reason: a valid empty analysis previously called plt.subplots(0, 1) and aborted the pipeline.
     if not target_ratios:

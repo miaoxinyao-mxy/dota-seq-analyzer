@@ -46,7 +46,8 @@ class OutputCleanupCLITests(unittest.TestCase):
     def _argument(command, option):
         return command[command.index(option) + 1]
 
-    def _run_cli(self, output, keep_tmp=False, fail_at=None):
+    # 2026-12-10: The cleanup tests pin the original ASV path; OTU mode (the default) has its own test.
+    def _run_cli(self, output, keep_tmp=False, fail_at=None, typing_method="asv"):
         calls = []
 
         def fake_step(name, command, staging):
@@ -91,6 +92,16 @@ class OutputCleanupCLITests(unittest.TestCase):
         ]
         if keep_tmp:
             argv.append("--keep-tmp")
+        if typing_method == "asv":
+            argv.extend(["--typing-method", "asv"])
+        else:
+            vsearch = self.root / "vsearch"
+            vsearch.write_text("#!/bin/sh\n", encoding="utf-8")
+            vsearch.chmod(0o755)
+            for required in ("library/seqs.fna", "taxonomy/names.dmp", "taxonomy/nodes.dmp"):
+                (self.taxonomy / required).parent.mkdir(parents=True, exist_ok=True)
+                (self.taxonomy / required).write_text("", encoding="utf-8")
+            argv.extend(["--vsearch", str(vsearch)])
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(cli, "_run_step", side_effect=fake_step), \
              mock.patch.object(cli, "check_reference_fasta", return_value="Valid"), \
@@ -159,6 +170,34 @@ class OutputCleanupCLITests(unittest.TestCase):
         self.assertFalse((output / "tmp").exists())
         self.assertTrue((output / "reports" / "summary.tsv").is_file())
         self.assertTrue((output / "figures" / "barcode_group_size_qc.png").is_file())
+
+    def test_asv_mode_runs_kraken_and_asv_typing(self):
+        calls = self._run_cli(self.root / "asv_output")
+        names = [name for name, _ in calls]
+        by_name = {name: command for name, command in calls}
+        self.assertIn("Classify taxonomy reads", names)
+        self.assertIn("Type and filter cell sequence variants", names)
+        self.assertNotIn("Type cells by 97% OTU and GreenGenes2", names)
+        self.assertIn("--kraken_output", by_name["Assign read packets"])
+        self.assertNotIn("--skip_taxonomy", by_name["Build cell summaries"])
+
+    def test_otu_mode_is_default_and_skips_kraken(self):
+        output = self.root / "otu_output"
+        calls = self._run_cli(output, typing_method="otu")
+        names = [name for name, _ in calls]
+        by_name = {name: command for name, command in calls}
+        self.assertNotIn("Classify taxonomy reads", names)
+        self.assertNotIn("Type and filter cell sequence variants", names)
+        self.assertNotIn("--kraken_output", by_name["Assign read packets"])
+        self.assertIn("--skip_taxonomy", by_name["Build cell summaries"])
+        otu = by_name["Type cells by 97% OTU and GreenGenes2"]
+        self.assertTrue(otu[1].endswith("otu_typing.py"))
+        self.assertEqual("tmp/asv_stats.json", self._argument(otu, "--stats_json"))
+        self.assertLess(names.index("Type cells by 97% OTU and GreenGenes2"),
+                        names.index("Filter target background"))
+        background = by_name["Filter target background"]
+        self.assertEqual("tmp/asv_barcode_summary.tsv",
+                         self._argument(background, "--input_arg_barcode_summary_tsv"))
 
     def test_keep_tmp_preserves_complete_tmp(self):
         output = self.root / "kept"
