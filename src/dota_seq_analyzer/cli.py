@@ -239,6 +239,8 @@ def main() -> None:
             "taxonomy_minimum_identity": config.OTU_TAXONOMY_MIN_IDENTITY,
             "kraken2_and_mle": "not run",
         }
+        # 2026-12-10: OTU mode keeps the >= 10-cell minimum but drops the 0.5% cell-fraction minimum.
+        runtime_config["parameters"]["asv"]["final_minimum_cell_fraction"] = config.OTU_FINAL_MIN_CELL_FRACTION
 
     for directory in (
         output_dir,

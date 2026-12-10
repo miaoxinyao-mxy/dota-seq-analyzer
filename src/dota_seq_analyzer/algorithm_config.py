@@ -85,3 +85,7 @@ OTU_UNCLASSIFIED_SEED = 1
 # GreenGenes2 naming of OTU centroids (R1 and R2 cores matched separately; genus-level consensus)
 OTU_TAXONOMY_MIN_IDENTITY = 0.94
 OTU_TAXONOMY_MAXHITS = 2000
+# 2026-12-10: Final abundance rule in OTU mode: >= ASV_FINAL_MIN_CELL_COUNT cells, no minimum cell fraction.
+# Reason: user decision to keep small real populations (Lacticaseibacillus, 0.39% of cells at 3% spike-in);
+# 97% OTUs do not fragment like exact ASVs. In the Dec 2 libraries this adds only that population.
+OTU_FINAL_MIN_CELL_FRACTION = 0.0
