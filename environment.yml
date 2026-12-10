@@ -16,5 +16,6 @@ dependencies:
   - matplotlib
   - biopython
   - kraken2
+  - vsearch
   - blast
   - primer3
