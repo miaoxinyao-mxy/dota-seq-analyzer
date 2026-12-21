@@ -47,7 +47,7 @@ class OutputCleanupCLITests(unittest.TestCase):
         return command[command.index(option) + 1]
 
     # 2026-12-10: The cleanup tests pin the original ASV path; OTU mode (the default) has its own test.
-    def _run_cli(self, output, keep_tmp=False, fail_at=None, typing_method="asv"):
+    def _run_cli(self, output, keep_tmp=False, fail_at=None, typing_method="asv", extra=()):
         calls = []
 
         def fake_step(name, command, staging):
@@ -102,6 +102,7 @@ class OutputCleanupCLITests(unittest.TestCase):
                 (self.taxonomy / required).parent.mkdir(parents=True, exist_ok=True)
                 (self.taxonomy / required).write_text("", encoding="utf-8")
             argv.extend(["--vsearch", str(vsearch)])
+        argv.extend(extra)
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(cli, "_run_step", side_effect=fake_step), \
              mock.patch.object(cli, "check_reference_fasta", return_value="Valid"), \
@@ -198,6 +199,16 @@ class OutputCleanupCLITests(unittest.TestCase):
         background = by_name["Filter target background"]
         self.assertEqual("tmp/asv_barcode_summary.tsv",
                          self._argument(background, "--input_arg_barcode_summary_tsv"))
+
+    def test_species_templates_are_passed_to_otu_typing(self):
+        templates = self.root / "species.fa"
+        templates.write_text(">A\nACGT\n", encoding="utf-8")
+        calls = self._run_cli(self.root / "species_output", typing_method="otu",
+                              extra=("--species-templates", str(templates)))
+        by_name = {name: command for name, command in calls}
+        self.assertNotIn("Type cells by 97% OTU and GreenGenes2", by_name)
+        typing = by_name["Type cells by 16S species templates"]
+        self.assertEqual(str(templates.resolve()), self._argument(typing, "--species_templates"))
 
     def test_keep_tmp_preserves_complete_tmp(self):
         output = self.root / "kept"
