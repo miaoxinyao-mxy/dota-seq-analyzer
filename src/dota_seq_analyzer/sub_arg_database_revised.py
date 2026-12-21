@@ -318,7 +318,12 @@ def match_ids_to_genes_bc(
                 filtered_arg_ids_with_bs.extend(arg_ids_with_bs)
 
     # extract list of the IDs of all ARG reads corresponding to barcodes in the current filtered barcode list
-    filtered_arg_ids = [id_with_b.split("|")[0] for id_with_b in filtered_arg_ids_with_bs]
+    # 2026-12-21: Look up barcodes in a dict instead of searching a list for every read packet.
+    # Reason: speed; the first barcode listed for a read ID is still the one used.
+    filtered_arg_ids = {}
+    for id_with_b in filtered_arg_ids_with_bs:
+        read_id, bc = id_with_b.split("|")[:2]
+        filtered_arg_ids.setdefault(read_id, bc)
 
     # compile a dictionary mapping each ARG read's ID to its corresponding gene number and barcode
     # this ids_to_genes_bc dictionary will be in the form of {"ID": "gene_num|barcode", ...}
@@ -329,7 +334,7 @@ def match_ids_to_genes_bc(
             packet = json.loads(line.strip())
             id = packet["ID"] # get ID
             if id in filtered_arg_ids: # only use IDs that are in our filtered IDs list
-                bc = filtered_arg_ids_with_bs[filtered_arg_ids.index(id)].split("|")[1] # get barcode
+                bc = filtered_arg_ids[id] # get barcode
                 gene_num = packet["gene"].index(1) # get gene number
                 ids_to_genes_bc[id] = f"{gene_num}|{bc}" # add to the dictionary
     return ids_to_genes_bc
@@ -417,13 +422,48 @@ def get_all_sub_arg_seqs(
 
     return sub_arg_seqs
 
+class ShiftIndex:
+    """
+    Find the dominant sequences that could equal a sequence after a shift, without scanning all of them.
+    2026-12-21: Only used when no mismatches are allowed (the default).
+    Reason: genes can have >10,000 distinct sequences; every candidate is still checked with the normal distance.
+    If two equally long reads match exactly at a shift of -S..S, the read without its S outer bases on each side
+    occurs in the other read at an offset of 0..2S. Other lengths are returned as candidates without lookup.
+    """
+    def __init__(self, max_shift):
+        self.max_shift, self.order, self.by_core, self.lengths = max_shift, {}, defaultdict(list), defaultdict(list)
+
+    def _lengths(self, seq):
+        return tuple(len(part) for part in seq.split("|", 1))
+
+    def add(self, seq):
+        self.order[seq] = len(self.order)
+        self.lengths[self._lengths(seq)].append(seq)
+        r1, _ = seq.split("|", 1)
+        width = len(r1) - 2 * self.max_shift
+        for core in {r1[i:i + width] for i in range(2 * self.max_shift + 1)} if width > 0 else ():
+            self.by_core[core].append(seq)
+
+    def candidates(self, seq):
+        """Possible matches in the order they were added (most common first)."""
+        lengths = self._lengths(seq)
+        if lengths[0] <= 2 * self.max_shift:
+            return list(self.order)
+        found = {d for d in self.by_core.get(seq[self.max_shift:lengths[0] - self.max_shift], ())
+                 if self._lengths(d) == lengths}
+        for other, seqs in self.lengths.items():
+            if other != lengths:
+                found.update(seqs)
+        return sorted(found, key=self.order.get)
+
 def cluster_sub_arg_seqs(
     arg_names: List[str], sub_arg_seqs: List[Dict], nums_genes_eligible_for_sub_args: List[int], 
     max_mm_sub_arg: int, max_shift_sub_arg: int) -> List[Dict]:
     """
     Cluster the sub-ARG sequences, to create a whitelist of sub-ARG sequences for each ARG.
     Sub-ARG sequences are clustered based on the given max mismatch (should be zero) and max shift,
-     along with the fact that the cluster boundary should be maintained.
+     along with the fact that the cluster boundary should be maintained:
+     a sequence joins a cluster only if it is within range of every sequence already in that cluster.
     Returns the modified sub_arg_seqs list (now called clustered_sub_arg_seqs).
     """
 
@@ -449,15 +489,21 @@ def cluster_sub_arg_seqs(
         #         We want the dominant sequences to be the most common sequence in their respective clusters - 
         #         combined with the fact that more dominant sequences will be identified near the list's beginning, 
         #         this is why we must sort the sub-ARG sequence list by size (i.e. # of associated reads) before iterating through it.
+        # 2026-12-21: Check the boundary against the members of one cluster, not against all dominant sequences.
+        # Reason: dominant sequences of different clusters are out of range of each other by definition, so once a
+        #         gene had two clusters no shifted copy could merge any more and one sequence was split into several.
+        cluster_members = {} # dominant sequence -> all sequences in its cluster
+        index = ShiftIndex(max_shift_sub_arg) if max_mm_sub_arg == 0 else None
         for seq_s in sorted_sub_seqs:
             in_dominant_seqs = False
             # iterate through all dominant sub-ARG sequences identified so far for that ARG
-            for seq_d in clustered_sub_arg_seqs[gene_num]: 
+            for seq_d in (index.candidates(seq_s) if index else list(cluster_members)):
                 d = paired_semi_global_distance(seq_s, seq_d, max_shift=max_shift_sub_arg) # calculate distance between current sequence and given dominant sequence
                 # if current sequence can be clustered with one of the dominant sequences, then merge their read ID lists
-                if d <= max_mm_sub_arg and within_cluster_boundary(clustered_sub_arg_seqs[gene_num], seq_s, max_mm_sub_arg, max_shift_sub_arg):
+                if d <= max_mm_sub_arg and within_cluster_boundary(cluster_members[seq_d], seq_s, max_mm_sub_arg, max_shift_sub_arg):
                     in_dominant_seqs = True
                     clustered_sub_arg_seqs[gene_num][seq_d].extend(sub_arg_seqs[gene_num][seq_s]) # merge the read ID lists for that cluster
+                    cluster_members[seq_d].append(seq_s)
                     seq_added = True
                     break # similar sequence already in dominant sequences list
                     
@@ -465,6 +511,9 @@ def cluster_sub_arg_seqs(
             # then add it to clustered_sub_arg_seqs as a new dominant sequence
             if not in_dominant_seqs:
                 clustered_sub_arg_seqs[gene_num][seq_s] = sub_arg_seqs[gene_num][seq_s]
+                cluster_members[seq_s] = [seq_s]
+                if index:
+                    index.add(seq_s)
                 seq_added = True
 
             # sequence should have been added to clustered_sub_arg_seqs already; if not, return error

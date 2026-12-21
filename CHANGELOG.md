@@ -12,6 +12,12 @@
   primers (primer-linker artifacts with no target insert) are moved to unclassified
   before target counting, in both modes. Counts per target are written to
   `tmp/target_artifact_stats.json`. Primer matching is unchanged.
+- Target-sequence clustering (`--reference` or SSR targets only) checks the cluster boundary
+  within one cluster, as documented. Previously a sequence had to match every cluster of the
+  gene, so shifted copies stopped merging once a gene had two sequences. Positive cells per
+  target do not change; `<target>_seq_N` numbering and cell counts can.
+- Target-sequence reconstruction is much faster on large libraries (indexed read-ID and
+  shifted-sequence lookups; same results).
 - Primer-balance figure panels without cells in the plotted range are omitted.
 - 16S ASV cores are anchored to the 16S-F and 16S-R primer ends found by the upstream
   primer matcher (same acceptance rule) instead of fixed read coordinates, so 19/21-nt
