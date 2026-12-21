@@ -12,6 +12,9 @@
   primers (primer-linker artifacts with no target insert) are moved to unclassified
   before target counting, in both modes. Counts per target are written to
   `tmp/target_artifact_stats.json`. Primer matching is unchanged.
+- New optional `--species-templates FASTA` for `--typing-method otu`: when the species are
+  known, each 16S read is assigned to the closest template instead of a 97% OTU. Cell QC and
+  all later steps are unchanged, and the species name is reported. Without it, nothing changes.
 - Target-sequence clustering (`--reference` or SSR targets only) checks the cluster boundary
   within one cluster, as documented. Previously a sequence had to match every cluster of the
   gene, so shifted copies stopped merging once a gene had two sequences. Positive cells per

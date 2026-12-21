@@ -26,6 +26,12 @@ Steps
    references is reported down to the deepest rank where they all agree, at most genus
    (species is not resolved by this 16S region and is always None).
 
+Optional: --species_templates (2026-12-21)
+For communities whose species are known. Steps 2 and 4 are replaced: every unique core is assigned to the
+closest 16S template (>= OTU_IDENTITY), so close relatives stay apart and 16S copies of one species stay together
+when they share a template name. Cores equally close to several species are "tied": they count for the cell's
+species if it is one of them, otherwise as unassigned. Step 3 and everything after it are unchanged.
+
 The target background filter (filter_args.py) and the final abundance filter run unchanged afterwards.
 Kraken2 and the taxonomy MLE are not used.
 """
@@ -42,7 +48,7 @@ import pandas as pd
 
 import asv_typing_revised as at
 from extract_16s_reads import determine_16s_primers
-from helper_functions import get_arg_names, ensure_output_directories
+from helper_functions import get_arg_names, ensure_output_directories, open_maybe_gzip
 from algorithm_config import (
     OTU_IDENTITY, OTU_BUILD_MIN_16S_READS, OTU_BUILD_MIN_UNIQUE_SIZE,
     OTU_MAP_MAXACCEPTS, OTU_MAP_MAXREJECTS,
@@ -51,7 +57,7 @@ from algorithm_config import (
     OTU_UNCLASSIFIED_REF_MIN_READS, OTU_UNCLASSIFIED_REF_MIN_CELLS, OTU_UNCLASSIFIED_MAX_REF_OTUS,
     OTU_UNCLASSIFIED_REF_CELLS, OTU_UNCLASSIFIED_REF_READS_PER_CELL,
     OTU_UNCLASSIFIED_SPECIFIC_FRACTION, OTU_UNCLASSIFIED_ABSENT_FRACTION, OTU_UNCLASSIFIED_SEED,
-    OTU_TAXONOMY_MIN_IDENTITY, OTU_TAXONOMY_MAXHITS,
+    OTU_TAXONOMY_MIN_IDENTITY, OTU_TAXONOMY_MAXHITS, PRIMER_MAX_MISMATCHES,
 )
 
 MLE_COLUMNS = ["Predicted taxonomy", "Confidence", "Contamination", "Total # of 16s reads", "Technical noise count"]
@@ -222,6 +228,109 @@ def build_and_map_otus(core_results, n16, work_dir, vsearch, threads, log_path):
     return otu_seq, otu_size, assignment, stats
 
 
+# ---------------------------------------------------------------- 2b. known species: 16S templates
+_IUPAC = {"A": "A", "C": "C", "G": "G", "T": "T", "U": "T", "R": "AG", "Y": "CT", "S": "CG", "W": "AT", "K": "GT",
+          "M": "AC", "B": "CGT", "D": "AGT", "H": "ACT", "V": "ACG", "N": "ACGT"}
+
+
+def find_primer_end(seq, primer):
+    """(mismatches, end) of the best primer site in seq, or None above PRIMER_MAX_MISMATCHES."""
+    allowed = [_IUPAC[base] for base in primer.upper()]
+    best = None
+    for start in range(len(seq) - len(primer) + 1):
+        mismatches = sum(base not in ok for base, ok in zip(seq[start:start + len(primer)], allowed))
+        if mismatches <= PRIMER_MAX_MISMATCHES and (best is None or mismatches < best[0]):
+            best = (mismatches, start + len(primer))
+    return best
+
+
+def template_core(seq, fwd, rev, r1_offset, r2_offset):
+    """The core a read pair of this template would give (R1 part + R2 part), or None."""
+    r1_length, r2_length = R1_CORE_LENGTH, at.R2_END - at.R2_START
+    strands = [seq, reverse_complement(seq)]
+    sites = [(site, i) for i, strand in enumerate(strands) if (site := find_primer_end(strand, fwd))]
+    if not sites:
+        return None
+    (_, r1_end), strand = min(sites)
+    # R2 is normally read from the opposite strand; the same strand is only for libraries built that way.
+    r2_sites = [(site[0], order, site[1], other) for order, other in enumerate((1 - strand, strand))
+                if (site := find_primer_end(strands[other], rev))]
+    if not r2_sites:
+        return None
+    _, _, r2_end, r2_strand = min(r2_sites)
+    r1 = strands[strand][r1_end + r1_offset:][:r1_length]
+    r2 = strands[r2_strand][r2_end + r2_offset:][:r2_length]
+    core = r1 + r2
+    return core if len(core) == r1_length + r2_length and set(core) <= set("ACGT") else None
+
+
+def load_templates(path, primers_file):
+    """[(species, core)] from a FASTA. The header is the species name; repeat it for several 16S copies."""
+    records = []
+    with open_maybe_gzip(str(path), "r") as handle:
+        for line in handle:
+            line = line.strip()
+            if line.startswith(">"):
+                records.append([" ".join(line[1:].split()), ""])
+            elif line:
+                records[-1][1] += line.upper().replace("U", "T")
+    fwd, rev = determine_16s_primers(primers_file)
+    offsets = at.core_offsets(fwd, rev)
+    templates, owner = [], {}
+    for species, seq in records:
+        if "|" in species or species in ("", "None"):
+            raise ValueError(f"Species template name not allowed: '{species}'")
+        core = template_core(seq, fwd, rev, *offsets)
+        if core is None:
+            raise ValueError(f"Species template '{species}' must contain both 16S primer sites and the "
+                             "sequenced region after them, without ambiguous bases")
+        if owner.setdefault(core, species) != species:
+            raise ValueError(f"Species templates '{owner[core]}' and '{species}' are identical in the sequenced 16S "
+                             "region and cannot be told apart; give them one shared name")
+        if (species, core) not in templates:
+            templates.append((species, core))
+    return templates
+
+
+def map_to_templates(core_results, templates, work_dir, vsearch, threads, log_path):
+    """Same outputs as build_and_map_otus (keys are species names), plus tied cores -> set of species."""
+    uniques = Counter()
+    for _, _, cores in core_results:
+        uniques.update(cores)
+    order = [seq for seq, _ in uniques.most_common()]
+    write_fasta(f"{work_dir}/uniques.fa", [(f"u{i};size={uniques[s]}", s) for i, s in enumerate(order)])
+    write_fasta(f"{work_dir}/template_cores.fa", [(f"t{i}", core) for i, (_, core) in enumerate(templates)])
+    # Every template is compared (no early stop): the closest one must be found among near-identical species.
+    run_vsearch(vsearch, log_path, "--usearch_global", f"{work_dir}/uniques.fa", "--db", f"{work_dir}/template_cores.fa",
+                "--id", OTU_IDENTITY, "--strand", "plus", "--maxaccepts", 0, "--maxrejects", 0,
+                "--userout", f"{work_dir}/map.tsv", "--userfields", "query+target+id", threads=threads)
+    best = {}
+    with open(f"{work_dir}/map.tsv") as handle:
+        for line in handle:
+            query, target, identity = line.rstrip("\n").split("\t")
+            seq, species = order[int(query.split(";")[0][1:])], templates[int(target[1:])][0]
+            identity = float(identity)
+            if seq not in best or identity > best[seq][0]:
+                best[seq] = (identity, {species})
+            elif identity == best[seq][0]:
+                best[seq][1].add(species)
+    assignment = {seq: next(iter(species)) for seq, (_, species) in best.items() if len(species) == 1}
+    tied = {seq: species for seq, (_, species) in best.items() if len(species) > 1}
+    otu_seq, otu_size = {}, Counter()
+    for species, core in templates:
+        otu_seq.setdefault(species, core)
+    for seq, species in assignment.items():
+        otu_size[species] += uniques[seq]
+    stats = {
+        "species_templates": len(templates), "species": len(otu_seq), "unique_cores": len(order),
+        "unique_cores_assigned": len(assignment), "unique_cores_tied": len(tied),
+        "core_reads": int(sum(uniques.values())),
+        "core_reads_assigned": int(sum(uniques[s] for s in assignment)),
+        "core_reads_tied": int(sum(uniques[s] for s in tied)),
+    }
+    return otu_seq, otu_size, assignment, tied, stats
+
+
 # ---------------------------------------------------------------- 3. Layer-1 QC: unclassified reads
 def kmers(seq):
     k = OTU_UNCLASSIFIED_KMER
@@ -376,8 +485,14 @@ def conduct_otu_typing(args):
     print(f"OTU typing: {len(candidates)} barcodes with >= {OTU_MIN_CONCORDANT_READS} 16S reads", flush=True)
 
     core_results = extract_cores(candidates, reads, manifest, ids16, args.primers_file, args.threads)
-    otu_seq, otu_size, assignment, otu_stats = build_and_map_otus(
-        core_results, n16, work_dir, args.vsearch, args.threads, log_path)
+    tied = {}
+    if args.species_templates:
+        otu_seq, otu_size, assignment, tied, otu_stats = map_to_templates(
+            core_results, load_templates(args.species_templates, args.primers_file),
+            work_dir, args.vsearch, args.threads, log_path)
+    else:
+        otu_seq, otu_size, assignment, otu_stats = build_and_map_otus(
+            core_results, n16, work_dir, args.vsearch, args.threads, log_path)
 
     rows = []
     for barcode, found, cores in core_results:
@@ -385,6 +500,9 @@ def conduct_otu_typing(args):
         for seq, count in cores.items():
             if seq in assignment:
                 otu_counts[assignment[seq]] += count
+        if tied and otu_counts:
+            top = otu_counts.most_common(1)[0][0]
+            otu_counts[top] += sum(count for seq, count in cores.items() if top in tied.get(seq, ()))
         ranked = otu_counts.most_common()
         assigned = sum(otu_counts.values())
         rows.append({
@@ -427,6 +545,9 @@ def conduct_otu_typing(args):
     qc["otu"] = qc.top_otu.map(lambda c: otu_name.get(c, ""))
     named = {otu_name[c]: otu_seq[c] for c in cell_counts.index}
     lineage = name_otus(list(named), named, args.taxonomy_db, args.vsearch, args.threads, work_dir, log_path)
+    if args.species_templates:
+        for species in cell_counts.index:
+            lineage[otu_name[species]] = lineage[otu_name[species]].replace(" | S - None", f" | S - {species}")
     qc.to_csv(args.otu_cell_qc_tsv, sep="\t")
 
     # cell tables in the ASV-mode layout
@@ -484,6 +605,7 @@ def main():
     parser.add_argument("--unclassified_r2_fastq", required=True)
     parser.add_argument("--primers_file", required=True)
     parser.add_argument("--taxonomy_db", required=True, help="GreenGenes2 database directory (library/seqs.fna, taxonomy/*.dmp)")
+    parser.add_argument("--species_templates", help="FASTA of known species' 16S sequences; replaces OTU building")
     parser.add_argument("--vsearch", default="vsearch")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--work_dir", default="tmp/otu")
@@ -499,6 +621,9 @@ def main():
         if not os.path.exists(path):
             print(f"❌ Error: input file not found: {path}")
             sys.exit(1)
+    if args.species_templates and not os.path.exists(args.species_templates):
+        print(f"❌ Error: input file not found: {args.species_templates}")
+        sys.exit(1)
     ensure_output_directories(args.asv_barcode_summary_tsv, args.candidate_asv_barcode_summary_tsv,
                               args.global_asv_tsv, args.otu_cell_qc_tsv)
     stats = conduct_otu_typing(args)

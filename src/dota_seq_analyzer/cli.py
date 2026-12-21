@@ -5,6 +5,7 @@
 # Reason: users should run R1/R2 data with one command instead of invoking internal modules manually.
 
 import argparse
+import hashlib
 import json
 from importlib.metadata import PackageNotFoundError, version
 import os
@@ -83,6 +84,12 @@ def main() -> None:
         "--typing-method", choices=("otu", "asv"), default=config.DEFAULT_TYPING_METHOD,
         help="16S cell typing: otu (97%% OTUs, GreenGenes2 names; default) or asv (Kraken2 + MLE + ASVs)")
     parser.add_argument("--vsearch", default="vsearch", help="VSEARCH executable for --typing-method otu (default: vsearch on PATH)")
+    # 2026-12-21: Optional 16S templates for communities whose species are known.
+    # Reason: 97% OTUs merge close relatives and split species with several different 16S copies.
+    parser.add_argument(
+        "--species-templates", metavar="FASTA",
+        help="16S sequences of the known species, for --typing-method otu: each read is assigned to the closest "
+             "species instead of building OTUs. Header = species name (repeat it for several 16S copies)")
     # 2026-08-28: Expose the Stage 2 threshold in the public CLI.
     # Reason: users can control low-count taxon filtering without a separate skip flag.
     parser.add_argument("--min-cells-per-taxon", type=int, default=10, help="Minimum cells required per taxon; 0 disables Stage 2 filtering (default: 10)")
@@ -115,6 +122,15 @@ def main() -> None:
     )
     reference = Path(args.reference).expanduser().resolve() if args.reference else None
     otu_mode = args.typing_method == "otu"
+    species_templates = Path(args.species_templates).expanduser().resolve() if args.species_templates else None
+    if species_templates is not None:
+        if not otu_mode:
+            parser.error("--species-templates requires --typing-method otu")
+        if not species_templates.is_file():
+            parser.error(f"species template FASTA not found: {species_templates}")
+        template_validation = check_reference_fasta(str(species_templates))
+        if template_validation != "Valid":
+            parser.error(template_validation.replace("<Reference FASTA>", "<Species template FASTA>"))
     vsearch = None
     if otu_mode:
         vsearch = shutil.which(args.vsearch)
@@ -239,6 +255,12 @@ def main() -> None:
             "taxonomy_minimum_identity": config.OTU_TAXONOMY_MIN_IDENTITY,
             "kraken2_and_mle": "not run",
         }
+        if species_templates is not None:
+            runtime_config["parameters"]["cell_typing"].update({
+                "species_templates": str(species_templates),
+                "species_templates_sha256": hashlib.sha256(species_templates.read_bytes()).hexdigest(),
+                "species_assignment": "closest template at >= otu_identity; no OTU building",
+            })
         # 2026-12-10: OTU mode keeps the >= 10-cell minimum but drops the 0.5% cell-fraction minimum.
         runtime_config["parameters"]["asv"]["final_minimum_cell_fraction"] = config.OTU_FINAL_MIN_CELL_FRACTION
 
@@ -409,7 +431,7 @@ def main() -> None:
     )
     if otu_mode:
         _run_step(
-            "Type cells by 97% OTU and GreenGenes2",
+            "Type cells by 16S species templates" if species_templates else "Type cells by 97% OTU and GreenGenes2",
             [
                 python,
                 script("otu_typing.py"),
@@ -422,6 +444,7 @@ def main() -> None:
                 "--unclassified_r2_fastq", "tmp/unclassified_R2.fastq",
                 "--primers_file", str(primers),
                 "--taxonomy_db", str(taxonomy_db),
+                *(["--species_templates", str(species_templates)] if species_templates else []),
                 "--vsearch", vsearch,
                 "--threads", str(args.analysis_workers),
                 "--stats_json", "tmp/asv_stats.json",

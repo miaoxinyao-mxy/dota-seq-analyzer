@@ -30,6 +30,12 @@ VSEARCH and named at genus level from the GreenGenes2 sequences in the bundled
 database; Kraken2 is not run. Use `--typing-method asv` for the original
 Kraken2 + ASV typing. If VSEARCH is not on `PATH`, give it with `--vsearch`.
 
+If the species in the sample are known, add `--species-templates species_16s.fasta`.
+Each 16S read is then assigned to the closest species instead of a 97% OTU, which keeps
+close relatives apart and keeps the different 16S copies of one species together. Each
+header is the species name (repeat it for several 16S copies), and each sequence must
+include both 16S primer sites. Reads from species not in the file are left unassigned.
+
 If your interactive shell has already been initialized for Conda, you may
 optionally run `conda activate dota-seq-analyzer` before using the software.
 
